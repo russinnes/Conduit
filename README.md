@@ -158,6 +158,73 @@ both sides.
 
 ---
 
+## Example: a sensor behind a restrictive firewall
+
+A Raspberry Pi sits inside a corporate or public network that blocks inbound
+connections and everything outbound except web traffic on 443 — and may inspect
+what crosses it. You want the Pi's sensor data at your server anyway.
+
+The pattern: the sensor publishes to a **local MQTT broker on the Pi itself**,
+and Conduit bridges that broker out to your server over `wss://` on 443. The Pi
+only ever dials *out*, it looks like ordinary HTTPS, and the payload is sealed —
+so the firewall passes it and nothing in the path can read it. The sensor never
+has to know Conduit exists; it just talks to localhost.
+
+```
+  RASPBERRY PI (inside the firewall)                 YOUR SERVER (public)
+  ┌───────────────────────────────┐                 ┌─────────────────────────┐
+  │ sensor ──pub──► mosquitto      │                 │ reverse proxy  /m/       │
+  │                 (localhost)    │   wss / 443     │      │                  │
+  │                    │           │  ════════════►  │ conduit_mqtt (listen)    │
+  │          conduit_mqtt (connect)│  sealed, looks  │      │                  │
+  │          FORWARD=sensors/#     │  like HTTPS,    │ mosquitto (central)      │
+  └───────────────────────────────┘  outbound only  │  sensors/...  ──► your   │
+                                                     │               dashboards │
+                                                     └─────────────────────────┘
+```
+
+**On the Pi** (`docker-compose.yml`): a local broker plus Conduit as a client.
+
+```yaml
+services:
+  mosquitto:
+    image: eclipse-mosquitto
+    ports: ["1883:1883"]          # so local sensors can publish to it
+    restart: unless-stopped
+
+  conduit:
+    build: .
+    command: python3 -u conduit_mqtt.py
+    environment:
+      - ROLE=connect
+      - CONDUIT_URL=wss://tunnel.example.com/m
+      - RELINK_SECS=3600
+      - CONDUIT_PSK=${CONDUIT_PSK}
+      - CONDUIT_TOKEN=${CONDUIT_TOKEN}
+      - MQTT_HOST=mosquitto        # the Pi's own broker, on the compose network
+      - FORWARD=sensors/#
+    restart: unless-stopped
+```
+
+Your sensor just publishes locally — no tunnel awareness at all:
+
+```bash
+mosquitto_pub -h localhost -t sensors/temp -m 21.5
+# or Python/paho, rtl_433 -F mqtt, Tasmota, ESPHome, … anything that speaks MQTT
+```
+
+**On the server**: the listener (from the Deploy section) with `FORWARD=sensors/#`,
+behind the `/m/` proxy `location`, plus your central broker. Whatever the Pi
+publishes to `sensors/#` appears on the server's broker under the same topics, and
+your dashboards subscribe there as usual.
+
+Why a local broker on the Pi instead of piping the sensor straight in? It
+decouples everything: the sensor speaks plain MQTT to localhost and ignores the
+network, the broker buffers and handles reconnects, and several sensors or apps on
+the Pi can all publish locally and ride the one sealed tunnel out. The broker is
+the smart edge; Conduit is the dumb pipe. To tell multiple Pis apart on the
+server, give each a `CONDUIT_NODE` and use the switchboard (below).
+
 ## Uses
 
 The deployment above is the same for every role; swap the `command:` and set a
@@ -176,20 +243,40 @@ Key vars: `MQTT_HOST/PORT/USER/PASS`, `MQTT_TLS`, `FORWARD`, `QOS`, `MQTT_PROTO`
 
 ### Switchboard — many flows over one connection — `switchboard.py`
 
-Serves one endpoint; the subpath names the flow (`wss://host/c/<flow>`). By
-convention each flow is republished to MQTT as `conduit/<flow>`, so a brand-new
-flow needs no config here and no proxy change — your per-flow logic lives in
-ordinary MQTT subscribers. Point the proxy `location` at `/c/` (prefix) instead
-of `/m/`. The `conduit.sh` launcher gives you `conduit <name> <producer…>` on
-the client side:
+Serves one endpoint; the subpath after the base becomes the MQTT topic, with the
+hierarchy preserved. So the subpath carries both *which device* and *which flow*:
 
-```bash
-conduit mqtt    mosquitto_sub -h localhost -t '#' -F '%t %p'
-conduit sensors rtl_433 -F json
+```
+wss://host/c/<flow>           ->  conduit/<flow>
+wss://host/c/<node>/<flow>    ->  conduit/<node>/<flow>
 ```
 
-Key vars: `CONDUIT_BROKER`, `CONDUIT_PREFIX`, `CONDUIT_MQTT_USER/PASS`,
-`CONDUIT_PUB/SUB` (command templates — point a flow at anything, not just MQTT).
+A brand-new flow or device needs no config here and no proxy change. Point the
+proxy `location` at `/c/` (prefix) instead of `/m/`. On each client, set
+`CONDUIT_NODE` once and the `conduit.sh` launcher prepends it automatically:
+
+```bash
+# on device "site-a":  export CONDUIT_NODE=site-a
+conduit mqtt    mosquitto_sub -h localhost -t '#' -F '%t %p'   # -> conduit/site-a/mqtt
+conduit sensors rtl_433 -F json                                 # -> conduit/site-a/sensors
+```
+
+Then on the server, MQTT wildcards pull it apart however you like:
+
+```bash
+mosquitto_sub -t 'conduit/#'           # everything, every device
+mosquitto_sub -t 'conduit/+/sensors'   # sensors from every device
+mosquitto_sub -t 'conduit/site-a/#'    # everything from site-a
+```
+
+Adding another device is just another box with a different `CONDUIT_NODE` —
+nothing changes on the server. (With one shared PSK the node name differentiates
+but doesn't *authenticate*; for enforced per-device identity, give each its own
+key.)
+
+Key vars: `CONDUIT_BASE`, `CONDUIT_BROKER`, `CONDUIT_PREFIX`,
+`CONDUIT_MQTT_USER/PASS`, `CONDUIT_PUB/SUB` (command templates — point a flow at
+anything, not just MQTT); `CONDUIT_NODE` on the client (via `conduit.sh`).
 
 ### Point-to-point pipe & files — `bridge.py`
 
@@ -223,6 +310,8 @@ Key vars: `PIPE_STDIN`, `SEND_FILE`, `RELINK_SECS`.
 | `ROLE` | yes | `listen` or `connect` |
 | `CONDUIT_BIND` / `CONDUIT_URL` | by role | listen binds; connect dials |
 | `RELINK_SECS` | no | reconnect every N seconds to rotate keys (0 = off) |
+| `CONDUIT_NODE` | no | client-side device name; `conduit.sh` prepends it to the subpath so a device's data lands under `conduit/<node>/…` |
+| `CONDUIT_BASE` | no | switchboard path prefix dropped before routing (default `/c`) |
 
 Per-role vars are listed under each use above.
 
@@ -252,4 +341,5 @@ carrier.
 
 ## License
 
-MIT 
+MIT (add a `LICENSE` file). Use at your own risk; see the crypto provenance note
+above.
