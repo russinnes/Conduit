@@ -252,5 +252,4 @@ carrier.
 
 ## License
 
-MIT (add a `LICENSE` file). Use at your own risk; see the crypto provenance note
-above.
+MIT 
